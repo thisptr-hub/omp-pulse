@@ -963,15 +963,22 @@ public class OmpShellActivity extends BridgeActivity {
         // this client through location.reload(), so deleting its cache first
         // caused sw.js to reject navigation with net::ERR_FAILED (black screen
         // with the upside-down Android icon). The next worker's activate event
-        // prunes superseded release caches once it owns the page.
+        // prunes superseded release caches once it owns the page. Reload only
+        // when there was something to clear: a fresh origin (first laptop
+        // pairing) has no worker or caches, and reloading it after a pairing
+        // fragment was consumed dropped the first connection onto the home page.
         view.evaluateJavascript("(function(){try{"
                 + "if(!document.getElementById('root')||!navigator.serviceWorker)return 'skip';"
                 + "(async()=>{try{"
+                + "let stale=false;"
                 + "const r=await navigator.serviceWorker.getRegistrations();"
-                + "await Promise.all(r.map(x=>x.unregister()));"
+                + "if(r.length){await Promise.all(r.map(x=>x.unregister()));stale=true;}"
                 + "const k=await caches?.keys?.()??[];"
-                + "await Promise.all(k.filter(n=>!n.startsWith('omp-pulse-release-')).map(x=>caches.delete(x)));"
-                + "}catch(e){}location.reload();})();"
+                + "const old=k.filter(n=>!n.startsWith('omp-pulse-release-'));"
+                + "if(old.length){await Promise.all(old.map(x=>caches.delete(x)));stale=true;}"
+                + "if(stale)location.reload();"
+                + "}catch(e){}"
+                + "})();"
                 + "return 'ok';"
                 + "}catch(e){return 'skip';}})()",
                 result -> {
