@@ -75,6 +75,7 @@ public class OmpShellActivity extends BridgeActivity {
     private ConnectivityManager.NetworkCallback underlayNetworkCallback;
     private volatile Network activeUnderlayNetwork;
     private ScriptHandler tokenBootstrapScript;
+    private ScriptHandler serviceWorkerProbeScript;
     private boolean tokenMigrationRetryStarted = false;
     // True once a configured app document has finished loading, false from the
     // moment the next one starts. A hash route evaluated in between runs in the
@@ -177,6 +178,7 @@ public class OmpShellActivity extends BridgeActivity {
                 wv.addJavascriptInterface(localModeBridge, "OmpLocal");
                 NativeOutboxBridge.install(this, wv);
                 tokenBootstrapScript = NativeConfig.installPairingTokenBootstrap(this, wv);
+                serviceWorkerProbeScript = NativeConfig.installServiceWorkerProbe(this, wv);
                 WebSettings s = wv.getSettings();
                 // LOAD_DEFAULT, not LOAD_NO_CACHE. NO_CACHE was a fix for the
                 // legacy root client, whose unhashed index.html/qol.js were
@@ -322,8 +324,9 @@ public class OmpShellActivity extends BridgeActivity {
         }
         unregisterNetworkReload();
         unregisterUnderlayNetworkWatcher();
-        // The handle belongs to the dead WebView; the rebuilt Activity installs its own.
+        // The handles belong to the dead WebView; the rebuilt Activity installs its own.
         tokenBootstrapScript = null;
+        serviceWorkerProbeScript = null;
         NativeOutboxBridge.forgetPage(view);
         SHELLS.rendererGone(this);
         ViewParent parent = view.getParent();
@@ -424,6 +427,8 @@ public class OmpShellActivity extends BridgeActivity {
         removeTokenBootstrap();
         tokenMigrationRetryStarted = false;
         tokenBootstrapScript = NativeConfig.installPairingTokenBootstrap(this, wv);
+        removeServiceWorkerProbe();
+        serviceWorkerProbeScript = NativeConfig.installServiceWorkerProbe(this, wv);
         setFallback(false);
         String appUrl = NativeConfig.appUrl(this);
         // claimDaemonPort may have moved the daemon off a port another process
@@ -630,6 +635,7 @@ public class OmpShellActivity extends BridgeActivity {
         unregisterNetworkReload();
         unregisterUnderlayNetworkWatcher();
         removeTokenBootstrap();
+        removeServiceWorkerProbe();
         super.onDestroy();
     }
 
@@ -637,6 +643,12 @@ public class OmpShellActivity extends BridgeActivity {
         if (tokenBootstrapScript == null) return;
         try { tokenBootstrapScript.remove(); } catch (Throwable ignored) {}
         tokenBootstrapScript = null;
+    }
+
+    private void removeServiceWorkerProbe() {
+        if (serviceWorkerProbeScript == null) return;
+        try { serviceWorkerProbeScript.remove(); } catch (Throwable ignored) {}
+        serviceWorkerProbeScript = null;
     }
 
     private void handleDeepLinkIntent(Intent intent) {
@@ -964,28 +976,42 @@ public class OmpShellActivity extends BridgeActivity {
         // this client through location.reload(), so deleting its cache first
         // caused sw.js to reject navigation with net::ERR_FAILED (black screen
         // with the upside-down Android icon). The next worker's activate event
-        // prunes superseded release caches once it owns the page. Reload only
-        // when there was something to clear: a fresh origin (first laptop
-        // pairing) has no worker or caches, and reloading it after a pairing
-        // fragment was consumed dropped the first connection onto the home page.
+        // prunes superseded release caches once it owns the page. The document
+        // start probe records whether an existing worker controlled the
+        // navigation: a fresh origin has no controller even if the page
+        // registers its first worker before onPageFinished, and that new worker
+        // must not be treated as stale (that reloaded the first laptop pairing
+        // after its fragment was consumed). A controlled document runs cleanup
+        // and reloads even on cleanup failure; failures leave client_reset
+        // unset so the next document retries.
         view.evaluateJavascript("(function(){try{"
                 + "if(!document.getElementById('root')||!navigator.serviceWorker)return 'skip';"
+                + "var had=window.__ompHadController;"
+                + "if(had===false)return 'done';"
                 + "window.__ompReset='pending';"
                 + "(async()=>{try{"
-                + "let stale=false;"
+                + "let stale=had===true;"
                 + "const r=await navigator.serviceWorker.getRegistrations();"
                 + "if(r.length){await Promise.all(r.map(x=>x.unregister()));stale=true;}"
                 + "const k=await caches?.keys?.()??[];"
                 + "const old=k.filter(n=>!n.startsWith('omp-pulse-release-'));"
                 + "if(old.length){await Promise.all(old.map(x=>caches.delete(x)));stale=true;}"
-                + "if(stale){window.__ompReset='reload';location.reload();}"
-                + "else window.__ompReset='done';"
-                + "}catch(e){window.__ompReset='error';}"
-                + "})();"
+                + "window.__ompReset=stale?'reload':'done';"
+                + "if(stale)location.reload();"
+                + "}catch(e){"
+                + "if(had===true){window.__ompReset='reload-error';location.reload();}"
+                + "else window.__ompReset='error';"
+                + "}})();"
                 + "return 'started';"
                 + "}catch(e){return 'skip';}})()",
                 result -> {
                     if (settled[0] || !ownsView(view) || navigationGeneration != resetNavigation) return;
+                    if ("\"done\"".equals(result)) {
+                        settled[0] = true;
+                        prefs.edit().putInt(key, version).apply();
+                        finishConfiguredPage(view);
+                        return;
+                    }
                     if (!"\"started\"".equals(result)) {
                         settled[0] = true;
                         finishConfiguredPage(view);
@@ -1010,6 +1036,11 @@ public class OmpShellActivity extends BridgeActivity {
                 settled[0] = true;
                 prefs.edit().putInt(key, version).apply();
                 finishConfiguredPage(view);
+                return;
+            }
+            if ("\"reload-error\"".equals(result)) {
+                // The page is reloading to retry cleanup; leave the marker unset.
+                settled[0] = true;
                 return;
             }
             if ("\"error\"".equals(result) || result == null || "null".equals(result) || attempts >= 100) {
