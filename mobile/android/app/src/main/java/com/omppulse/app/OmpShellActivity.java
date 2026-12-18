@@ -866,22 +866,14 @@ public class OmpShellActivity extends BridgeActivity {
                     }
                 }
                 // Once per app version and origin, drop the page's service
-                // worker and its caches, then reload. A computer that changed
-                // builds (or a phone that last saw an older daemon there) kept
-                // serving the cached old client indefinitely: it showed a dead
-                // pairing page the new daemon refused. Credentials live in
-                // localStorage and TokenStore, which this does not touch.
+                // worker and its caches, reloading only when one existed. A
+                // computer that changed builds (or a phone that last saw an
+                // older daemon there) kept serving the cached old client
+                // indefinitely: it showed a dead pairing page the new daemon
+                // refused. Credentials live in localStorage and TokenStore,
+                // which this does not touch.
                 if (configured && resetStaleClient(view, url)) return;
-                // Cold-start intents must wait for the actual document,
-                // not an 800ms guess that loses targets on a slow connection.
-                if (configured && pendingDeepLink != null) {
-                    applyDeepLink(pendingDeepLink);
-                } else if (configured) {
-                    view.post(() -> clearVisibleConversationNotifications(view));
-                }
-                if (configured && PendingShare.hasPending()) {
-                    notifyShareReceived();
-                }
+                if (configured) finishConfiguredPage(view);
             }
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
@@ -948,7 +940,14 @@ public class OmpShellActivity extends BridgeActivity {
         return url != null && url.startsWith(NativeConfig.appUrl(this));
     }
 
-    /** @return true when a reset was started; the page reloads itself after it. */
+    /**
+     * Start the once-per-app-version/origin stale-client check. The JS returns
+     * before the async cleanup finishes, so no page-finished work runs here:
+     * the polled state reports whether a reload was started, or the callback
+     * runs the remaining work itself when it was not.
+     *
+     * @return true when the async check was started; false when no reset is due.
+     */
     private boolean resetStaleClient(WebView view, String url) {
         String origin = NativeConfig.originOf(url);
         if (origin == null) return false;
@@ -956,6 +955,8 @@ public class OmpShellActivity extends BridgeActivity {
         String key = "client_reset:" + origin;
         int version = BuildConfig.VERSION_CODE;
         if (prefs.getInt(key, -1) == version) return false;
+        final long resetNavigation = navigationGeneration;
+        final boolean[] settled = {false};
         // Only run on a real app document (never on Chromium's error page, where
         // navigator.serviceWorker is absent and committing client_reset would
         // burn recovery). Never wipe omp-pulse-release-* caches while a worker
@@ -969,6 +970,7 @@ public class OmpShellActivity extends BridgeActivity {
         // fragment was consumed dropped the first connection onto the home page.
         view.evaluateJavascript("(function(){try{"
                 + "if(!document.getElementById('root')||!navigator.serviceWorker)return 'skip';"
+                + "window.__ompReset='pending';"
                 + "(async()=>{try{"
                 + "let stale=false;"
                 + "const r=await navigator.serviceWorker.getRegistrations();"
@@ -976,17 +978,63 @@ public class OmpShellActivity extends BridgeActivity {
                 + "const k=await caches?.keys?.()??[];"
                 + "const old=k.filter(n=>!n.startsWith('omp-pulse-release-'));"
                 + "if(old.length){await Promise.all(old.map(x=>caches.delete(x)));stale=true;}"
-                + "if(stale)location.reload();"
-                + "}catch(e){}"
+                + "if(stale){window.__ompReset='reload';location.reload();}"
+                + "else window.__ompReset='done';"
+                + "}catch(e){window.__ompReset='error';}"
                 + "})();"
-                + "return 'ok';"
+                + "return 'started';"
                 + "}catch(e){return 'skip';}})()",
                 result -> {
-                    if ("\"ok\"".equals(result)) {
-                        prefs.edit().putInt(key, version).apply();
+                    if (settled[0] || !ownsView(view) || navigationGeneration != resetNavigation) return;
+                    if (!"\"started\"".equals(result)) {
+                        settled[0] = true;
+                        finishConfiguredPage(view);
+                        return;
                     }
+                    pollStaleReset(view, prefs, key, version, resetNavigation, settled, 0);
                 });
         return true;
+    }
+
+    private void pollStaleReset(WebView view, android.content.SharedPreferences prefs, String key,
+            int version, long resetNavigation, boolean[] settled, int attempts) {
+        if (settled[0] || !ownsView(view) || navigationGeneration != resetNavigation) return;
+        view.evaluateJavascript("window.__ompReset", result -> {
+            if (settled[0] || !ownsView(view) || navigationGeneration != resetNavigation) return;
+            if ("\"reload\"".equals(result)) {
+                settled[0] = true;
+                prefs.edit().putInt(key, version).apply();
+                return;
+            }
+            if ("\"done\"".equals(result)) {
+                settled[0] = true;
+                prefs.edit().putInt(key, version).apply();
+                finishConfiguredPage(view);
+                return;
+            }
+            if ("\"error\"".equals(result) || result == null || "null".equals(result) || attempts >= 100) {
+                // Leave client_reset unset so the next document retries cleanup.
+                settled[0] = true;
+                finishConfiguredPage(view);
+                return;
+            }
+            view.postDelayed(() -> pollStaleReset(view, prefs, key, version, resetNavigation, settled, attempts + 1), 50);
+        });
+    }
+
+    /** Finish work that must run once the configured document is loaded. */
+    private void finishConfiguredPage(WebView view) {
+        if (!ownsView(view) || !isConfiguredAppUrl(view.getUrl()) || !isConfiguredAppUrl(trackedPageUrl)) return;
+        // Cold-start intents must wait for the actual document, not an 800ms
+        // guess that loses targets on a slow connection.
+        if (pendingDeepLink != null) {
+            applyDeepLink(pendingDeepLink);
+        } else {
+            view.post(() -> clearVisibleConversationNotifications(view));
+        }
+        if (PendingShare.hasPending()) {
+            notifyShareReceived();
+        }
     }
 
     private static boolean isFallbackUrl(String url) {
